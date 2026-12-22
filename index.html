@@ -196,6 +196,12 @@
   <div class="connect-sub" id="bleSub">Bấm nút để quét và kết nối ESP32 9DOF / BLE</div>
   <button class="btn-connect blue" id="cBtn" onclick="go()">Kết nối Bluetooth</button>
 </div>
+<!-- Thiet bi 2 (tay): ghi dong thoi, cung dong ho voi thiet bi 1 -->
+<div class="connect-card">
+  <div class="connect-name" id="ble2Name">Thiết bị 2 (tay): chưa kết nối</div>
+  <div class="connect-sub" id="ble2Sub">Tuỳ chọn. Kết nối thiết bị 1 (bụng) trước, rồi chọn ESP32 còn lại.</div>
+  <button class="btn-connect blue" id="c2Btn" onclick="go2()">Kết nối thiết bị 2</button>
+</div>
 
 <!-- Activity Label Selector -->
 <div class="act-card">
@@ -278,6 +284,7 @@
   <div class="vals" style="grid-template-columns:1fr 1fr">
     <div class="val-card bpm"><div class="val-label">BPM (Live)</div><div class="val-num" id="quickBpm">--</div></div>
     <div class="val-card ibi"><div class="val-label">IBI (ms)</div><div class="val-num" id="ibi">--</div></div>
+    <div class="val-card bpm"><div class="val-label">BPM tay (thiết bị 2)</div><div class="val-num" id="armBpm">--</div></div>
   </div>
   <div class="chart-wrap">
     <div class="chart-head"><span>Sóng PPG thô (Pulse Sensor)</span><span id="pulseRawVal">ADC: 0</span></div>
@@ -481,6 +488,35 @@ function onDC(){
   }
 }
 
+// Thiet bi 2 (tay): cung firmware, chi giu mau moi nhat de ghep vao dong cua thiet bi 1
+let dev2 = null, arm = null;
+function set2(name, sub, on){
+  $('ble2Name').textContent = name; $('ble2Sub').textContent = sub;
+  $('c2Btn').textContent = on ? 'Ngắt thiết bị 2' : 'Kết nối thiết bị 2';
+  $('c2Btn').className = 'btn-connect ' + (on ? 'red' : 'blue');
+}
+async function go2(){
+  if(dev2 && dev2.gatt.connected){ dev2.gatt.disconnect(); return; }
+  try{
+    dev2 = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'ESP32' }], optionalServices: [SVC] });
+    if(dev && dev2.id === dev.id){ dev2 = null; alert('Đây là thiết bị 1 (bụng). Hãy chọn ESP32 còn lại.'); return; }
+    dev2.addEventListener('gattserverdisconnected', () => { arm = null; $('armBpm').textContent = '--'; set2('Thiết bị 2 (tay): đã ngắt', 'Bấm để kết nối lại', false); });
+    set2('Thiết bị 2: đang kết nối...', '', false);
+    const ch = await (await (await dev2.gatt.connect()).getPrimaryService(SVC)).getCharacteristic(CHR);
+    await ch.startNotifications();
+    ch.addEventListener('characteristicvaluechanged', onData2);
+    set2('Thiết bị 2 (tay): ' + (dev2.name || 'ESP32'), 'Đang ghi kèm vào cùng file CSV', true);
+  } catch(e){ set2('Thiết bị 2 (tay): chưa kết nối', e.message, false); }
+}
+function onData2(e){
+  const d = e.target.value;
+  if(d.byteLength < 24) return;
+  const g = (i, k) => (d.getInt16(i, true) / k).toFixed(k === 1000 ? 4 : 2);
+  arm = { t: performance.now(), v: [g(0,1000), g(2,1000), g(4,1000), g(6,10), g(8,10), g(10,10), d.getInt16(18, true)] };
+  const bpm = d.getInt16(20, true);
+  $('armBpm').textContent = bpm > 0 ? bpm : '--';
+}
+
 // Data Parser
 function onData(e){
   const d = e.target.value;
@@ -545,9 +581,10 @@ function onData(e){
   gH.push([gx, gy, gz]); if(gH.length > N) gH.shift();
   mH.push([mx, my, mz]); if(mH.length > N) mH.shift();
 
-  // Ghi Dataset
+  // Ghi Dataset (thiet bi 2: lay mau moi nhat, bo trong neu cu hon 200 ms)
   if(rec){
-    const row = `${performance.now().toFixed(1)},${ax.toFixed(4)},${ay.toFixed(4)},${az.toFixed(4)},${gx.toFixed(2)},${gy.toFixed(2)},${gz.toFixed(2)},${mx.toFixed(2)},${my.toFixed(2)},${mz.toFixed(2)},${pulseRaw},${curActivityKey}`;
+    const A = arm && performance.now() - arm.t < 200 ? arm.v.join(',') : ',,,,,,';
+    const row = `${performance.now().toFixed(1)},${ax.toFixed(4)},${ay.toFixed(4)},${az.toFixed(4)},${gx.toFixed(2)},${gy.toFixed(2)},${gz.toFixed(2)},${mx.toFixed(2)},${my.toFixed(2)},${mz.toFixed(2)},${pulseRaw},${curActivityKey},${A}`;
     csv.push(row);
     rCnt++;
   }
@@ -674,7 +711,7 @@ function incrementCounter(){
   localStorage.setItem(storageKey, String(count + 1));
 }
 
-const CSV_HEADER = 'timestamp_ms,accX_g,accY_g,accZ_g,gyrX_dps,gyrY_dps,gyrZ_dps,magX_uT,magY_uT,magZ_uT,pulse_raw,activity\n';
+const CSV_HEADER = 'timestamp_ms,accX_g,accY_g,accZ_g,gyrX_dps,gyrY_dps,gyrZ_dps,magX_uT,magY_uT,magZ_uT,pulse_raw,activity,arm_accX_g,arm_accY_g,arm_accZ_g,arm_gyrX_dps,arm_gyrY_dps,arm_gyrZ_dps,arm_pulse_raw\n';
 
 function openExportModal(){
   if(!csv.length){

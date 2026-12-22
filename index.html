@@ -496,23 +496,36 @@ function set2(name, sub, on){
   $('c2Btn').className = 'btn-connect ' + (on ? 'red' : 'blue');
 }
 async function go2(){
-  if(dev2 && dev2.gatt.connected){ dev2.gatt.disconnect(); return; }
+  if(dev2 && dev2.gatt.connected){ stop2 = true; dev2.gatt.disconnect(); return; }
   try{
     dev2 = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'ESP32' }], optionalServices: [SVC] });
     if(dev && dev2.id === dev.id){ dev2 = null; alert('Đây là thiết bị 1 (bụng). Hãy chọn ESP32 còn lại.'); return; }
-    dev2.addEventListener('gattserverdisconnected', () => { arm = null; $('armBpm').textContent = '--'; set2('Thiết bị 2 (tay): đã ngắt', 'Bấm để kết nối lại', false); });
-    set2('Thiết bị 2: đang kết nối...', '', false);
-    const ch = await (await (await dev2.gatt.connect()).getPrimaryService(SVC)).getCharacteristic(CHR);
-    await ch.startNotifications();
-    ch.addEventListener('characteristicvaluechanged', onData2);
-    set2('Thiết bị 2 (tay): ' + (dev2.name || 'ESP32'), 'Đang ghi kèm vào cùng file CSV', true);
+    dev2.addEventListener('gattserverdisconnected', onDC2);
+    await connect2();
   } catch(e){ set2('Thiết bị 2 (tay): chưa kết nối', e.message, false); }
+}
+async function connect2(){
+  set2('Thiết bị 2: đang kết nối...', '', false);
+  const ch = await (await (await dev2.gatt.connect()).getPrimaryService(SVC)).getCharacteristic(CHR);
+  await ch.startNotifications();
+  ch.oncharacteristicvaluechanged = onData2;   // gan 1 lan, ket noi lai khong nhan doi listener
+  set2('Thiết bị 2 (tay): ' + (dev2.name || 'ESP32'), 'Đang ghi kèm vào cùng file CSV', true);
+}
+// tu ket noi lai thiet bi 2 khi rot (vd tay vung khi di bo), thu moi 2 s; bam "Ket noi" de chon lai thiet bi
+let stop2 = false;
+function onDC2(){
+  arm = null; $('armBpm').textContent = '--';
+  set2('Thiết bị 2 (tay): mất kết nối', 'Đang tự kết nối lại...', false);
+  if(stop2){ stop2 = false; set2('Thiết bị 2 (tay): đã ngắt', 'Bấm để kết nối lại', false); return; }
+  setTimeout(async () => {
+    if(!dev2 || dev2.gatt.connected) return;
+    try{ await connect2(); } catch(e){ onDC2(); }
+  }, 2000);
 }
 function onData2(e){
   const d = e.target.value;
   if(d.byteLength < 24) return;
-  const g = (i, k) => (d.getInt16(i, true) / k).toFixed(k === 1000 ? 4 : 2);
-  arm = { t: performance.now(), v: [g(0,1000), g(2,1000), g(4,1000), g(6,10), g(8,10), g(10,10), d.getInt16(18, true)] };
+  arm = { t: performance.now(), v: d.getInt16(18, true) };   // tay chi co pulse
   const bpm = d.getInt16(20, true);
   $('armBpm').textContent = bpm > 0 ? bpm : '--';
   const pr = d.getInt16(18, true);
@@ -588,8 +601,8 @@ function onData(e){
 
   // Ghi Dataset (thiet bi 2: lay mau moi nhat, bo trong neu cu hon 200 ms)
   if(rec){
-    const A = arm && performance.now() - arm.t < 200 ? arm.v.join(',') : ',,,,,,';
-    const row = `${performance.now().toFixed(1)},${ax.toFixed(4)},${ay.toFixed(4)},${az.toFixed(4)},${gx.toFixed(2)},${gy.toFixed(2)},${gz.toFixed(2)},${mx.toFixed(2)},${my.toFixed(2)},${mz.toFixed(2)},${pulseRaw},${curActivityKey},${A}`;
+    const A = arm && performance.now() - arm.t < 200 ? arm.v : '';
+    const row = `${performance.now().toFixed(1)},${ax.toFixed(4)},${ay.toFixed(4)},${az.toFixed(4)},${gx.toFixed(2)},${gy.toFixed(2)},${gz.toFixed(2)},${mx.toFixed(2)},${my.toFixed(2)},${mz.toFixed(2)},${curActivityKey},${A}`;
     csv.push(row);
     rCnt++;
   }
@@ -716,7 +729,7 @@ function incrementCounter(){
   localStorage.setItem(storageKey, String(count + 1));
 }
 
-const CSV_HEADER = 'timestamp_ms,accX_g,accY_g,accZ_g,gyrX_dps,gyrY_dps,gyrZ_dps,magX_uT,magY_uT,magZ_uT,pulse_raw,activity,arm_accX_g,arm_accY_g,arm_accZ_g,arm_gyrX_dps,arm_gyrY_dps,arm_gyrZ_dps,arm_pulse_raw\n';
+const CSV_HEADER = 'timestamp_ms,accX_g,accY_g,accZ_g,gyrX_dps,gyrY_dps,gyrZ_dps,magX_uT,magY_uT,magZ_uT,activity,arm_pulse_raw\n';
 
 function openExportModal(){
   if(!csv.length){

@@ -515,6 +515,9 @@ function onData2(e){
   arm = { t: performance.now(), v: [g(0,1000), g(2,1000), g(4,1000), g(6,10), g(8,10), g(10,10), d.getInt16(18, true)] };
   const bpm = d.getInt16(20, true);
   $('armBpm').textContent = bpm > 0 ? bpm : '--';
+  const pr = d.getInt16(18, true);
+  $('pulseRawVal').textContent = `ADC tay: ${pr}`;
+  pH.push(pr); if(pH.length > N) pH.shift();
 }
 
 // Data Parser
@@ -551,9 +554,11 @@ function onData(e){
 
     $('quickBpm').textContent = quickBpm > 0 ? quickBpm : '--';
     $('ibi').textContent = ibi;
-    $('pulseRawVal').textContent = `ADC: ${pulseRaw}`;
-
-    pH.push(pulseRaw); if(pH.length > N) pH.shift();
+    // co thiet bi 2 (tay) thi bieu do PPG ve song cua tay, khong ve nhieu cua bung
+    if(!(dev2 && dev2.gatt.connected)){
+      $('pulseRawVal').textContent = `ADC: ${pulseRaw}`;
+      pH.push(pulseRaw); if(pH.length > N) pH.shift();
+    }
   }
 
   // Cập nhật text giao diện

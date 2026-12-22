@@ -203,6 +203,18 @@
   <button class="btn-connect blue" id="c2Btn" onclick="go2()">Kết nối thiết bị 2</button>
 </div>
 
+<!-- Live On-Chip AI Activity (Cheb-RC v3 + Causal EMA-Hysteresis) -->
+<div class="act-card" id="aiActCard" style="border:1px solid rgba(56,189,248,0.35);background:rgba(15,23,42,0.85);">
+  <div class="act-header" style="margin-bottom:4px;">
+    <div class="act-title">🤖 AI Nhận diện trực tiếp trên ESP32-S3</div>
+    <div class="pill" id="aiActConf" style="background:rgba(56,189,248,0.15);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);">Chờ BLE</div>
+  </div>
+  <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-top:4px;">
+    <div id="aiActLabel" style="font-size:22px;font-weight:800;color:#f8fafc;">—</div>
+    <div id="aiActMeta" style="font-size:11px;color:#94a3b8;">Cheb-RC v3 (50Hz) • Chống nhiễu EMA-Hyst</div>
+  </div>
+</div>
+
 <!-- Activity Label Selector -->
 <div class="act-card">
   <div class="act-header">
@@ -360,6 +372,28 @@
 <script>
 const SVC = "19b10000-e8f2-537e-4f6c-d104768a1214";
 const CHR = "19b10002-e8f2-537e-4f6c-d104768a1214";
+const CHR_ACT = "19b10004-e8f2-537e-4f6c-d104768a1214";
+const ACT_VI_MAP = {
+  jumping: '🤸 Nhảy (jumping)',
+  lying: '🛏️ Nằm (lying)',
+  running: '🏃 Chạy bộ (running)',
+  sitting: '🪑 Ngồi (sitting)',
+  stairs: '🪜 Cầu thang (stairs)',
+  standing: '🧍 Đứng yên (standing)',
+  walking: '🚶 Đi bộ (walking)'
+};
+
+function onActivityData(e){
+  const txt = new TextDecoder().decode(e.target.value).trim();
+  // Format: "ACT:walking:95%"
+  if(!txt.startsWith('ACT:')) return;
+  const parts = txt.split(':');
+  const key = parts[1] || '';
+  const conf = parts[2] || '';
+  $('aiActLabel').textContent = ACT_VI_MAP[key] || key;
+  $('aiActConf').textContent = conf ? `Tin cậy ${conf}` : 'LIVE';
+  $('aiActMeta').textContent = `Cập nhật ${new Date().toLocaleTimeString()} • Cheb-RC v3 (0% blip)`;
+}
 
 const $ = id => document.getElementById(id);
 const N = 120;
@@ -457,6 +491,17 @@ async function doConnect(retries = 3){
       const ch = await svc.getCharacteristic(CHR);
       await ch.startNotifications();
       ch.addEventListener('characteristicvaluechanged', onData);
+
+      // Optional: subscribe to on-chip Cheb-RC v3 Activity Classifier (19b10004)
+      try {
+        const chAct = await svc.getCharacteristic(CHR_ACT);
+        await chAct.startNotifications();
+        chAct.addEventListener('characteristicvaluechanged', onActivityData);
+        const initVal = await chAct.readValue();
+        onActivityData({ target: { value: initVal } });
+      } catch(_) {
+        $('aiActConf').textContent = 'Firmware cũ';
+      }
 
       $('bleIcon').className = 'ble-icon on';
       $('bleIcon').textContent = '📶';

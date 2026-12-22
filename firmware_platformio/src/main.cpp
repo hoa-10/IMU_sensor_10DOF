@@ -2,6 +2,9 @@
 #include <Wire.h>
 #include <NimBLEDevice.h>
 #include "esp32_fall_ai_model.h"
+#ifdef ENABLE_ADL_CLASSIFIER
+#include "esp32_adl_cheb_rc.h"
+#endif
 
 #ifndef BLE_NAME
 #define BLE_NAME "ESP32_IMU"
@@ -19,10 +22,14 @@
 #define SERVICE_UUID         "19b10000-e8f2-537e-4f6c-d104768a1214"
 #define CHARACTERISTIC_UUID  "19b10002-e8f2-537e-4f6c-d104768a1214"
 #define CHAR_FALL_ALERT_UUID "19b10003-e8f2-537e-4f6c-d104768a1214"
+#define CHAR_ACTIVITY_UUID   "19b10004-e8f2-537e-4f6c-d104768a1214"
 
 NimBLEServer* pServer = nullptr;
 NimBLECharacteristic* pCharacteristic = nullptr;
 NimBLECharacteristic* pFallAlertChar = nullptr;
+#ifdef ENABLE_ADL_CLASSIFIER
+NimBLECharacteristic* pActivityChar = nullptr;
+#endif
 bool deviceConnected = false;
 
 // 12 x int16 Little-Endian = 24 bytes (goi tin stream lien tuc 50Hz)
@@ -269,6 +276,52 @@ static unsigned long ai_fall_alert_start_time = 0;
 static float ai_last_prob = 0.0f;
 static float ai_last_tilt_a = 0.0f;
 
+#ifdef ENABLE_ADL_CLASSIFIER
+// ===================== ON-CHIP EDGE CHEB-RC v3 ADL CLASSIFIER (CORE 0) =====================
+static AdlClassifierState adl_state;
+static float adl_ring_g[ADL_WIN][3];
+static float adl_ring_b[ADL_WIN][3];
+static float adl_ring_w[ADL_WIN][3];
+static int   adl_ring_head = 0;
+static int   adl_samples_total = 0;
+static int   adl_since_last = 0;
+
+// Double-buffered linear window handed off to Core 0 task (zero jitter on 50Hz Core 1 loop!)
+static float adl_snap_g[ADL_WIN][3];
+static float adl_snap_b[ADL_WIN][3];
+static float adl_snap_w[ADL_WIN][3];
+static volatile bool adl_busy = false;
+static volatile int  adl_cur_cls = 5;   // standing
+static volatile int  adl_cur_conf_pct = 0;
+static TaskHandle_t  adl_task_handle = nullptr;
+
+void adlInferenceTask(void* param) {
+  (void)param;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    unsigned long t0 = millis();
+    int cls = adl_state.predict_window(adl_snap_g, adl_snap_b, adl_snap_w);
+    int conf_pct = (int)(adl_state.last_conf * 100.0f + 0.5f);
+    if (conf_pct > 100) conf_pct = 100;
+    if (conf_pct < 0) conf_pct = 0;
+    adl_cur_cls = cls;
+    adl_cur_conf_pct = conf_pct;
+    unsigned long dt = millis() - t0;
+
+    if (deviceConnected && pActivityChar != nullptr) {
+      char actBuf[36];
+      snprintf(actBuf, sizeof(actBuf), "ACT:%s:%d%%", ADL_CLASS_NAMES[cls], conf_pct);
+      pActivityChar->setValue((uint8_t*)actBuf, strlen(actBuf));
+      pActivityChar->notify();
+    }
+    Serial.printf("[ADL AI] %s (%d%%) [raw:%s] (%lums)\n",
+                  ADL_CLASS_NAMES[cls], conf_pct,
+                  ADL_CLASS_NAMES[adl_state.last_raw_cls], dt);
+    adl_busy = false;
+  }
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0); // chay pin (khong cam USB): khong cho block loop 50Hz khi khong ai doc Serial
@@ -302,6 +355,18 @@ void setup() {
   std::string idleMsg = "STATUS:OK";
   pFallAlertChar->setValue((uint8_t*)idleMsg.c_str(), idleMsg.length());
 
+#ifdef ENABLE_ADL_CLASSIFIER
+  pActivityChar = pService->createCharacteristic(
+      CHAR_ACTIVITY_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
+  );
+  std::string initAct = "ACT:standing:0%";
+  pActivityChar->setValue((uint8_t*)initAct.c_str(), initAct.length());
+  adl_state.reset();
+  xTaskCreatePinnedToCore(adlInferenceTask, "adl_cheb_rc", 8192, nullptr, 1, &adl_task_handle, 0);
+  Serial.println("[AI] Edge Cheb-RC v3 ADL Classifier (50Hz + Causal EMA-Hyst): READY (Core 0)!");
+#endif
+
   pService->start();
 
   NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
@@ -334,6 +399,35 @@ void loop() {
     ai_gyr_buf[ai_buf_head][2] = gz;
     ai_buf_head = (ai_buf_head + 1) % AI_TOTAL_SAMPLES;
     if (ai_samples_recorded < AI_TOTAL_SAMPLES) ai_samples_recorded++;
+
+#ifdef ENABLE_ADL_CLASSIFIER
+    // 1b. Luu vao Ring Buffer 50Hz (192 mau = 3.84s, stride 96 = 1.92s) cho Edge Cheb-RC v3
+    float g_cur[3];
+    adl_state.update_gravity(ax, ay, az, g_cur);
+    adl_ring_g[adl_ring_head][0] = g_cur[0];
+    adl_ring_g[adl_ring_head][1] = g_cur[1];
+    adl_ring_g[adl_ring_head][2] = g_cur[2];
+    adl_ring_b[adl_ring_head][0] = ax - g_cur[0];
+    adl_ring_b[adl_ring_head][1] = ay - g_cur[1];
+    adl_ring_b[adl_ring_head][2] = az - g_cur[2];
+    adl_ring_w[adl_ring_head][0] = gx;
+    adl_ring_w[adl_ring_head][1] = gy;
+    adl_ring_w[adl_ring_head][2] = gz;
+    adl_ring_head = (adl_ring_head + 1) % ADL_WIN;
+    if (adl_samples_total < ADL_WIN) adl_samples_total++;
+    adl_since_last++;
+    if (adl_samples_total >= ADL_WIN && adl_since_last >= ADL_STRIDE && !adl_busy && adl_task_handle != nullptr) {
+      adl_since_last = 0;
+      adl_busy = true;
+      for (int i = 0; i < ADL_WIN; i++) {
+        int idx = (adl_ring_head + i) % ADL_WIN;
+        adl_snap_g[i][0] = adl_ring_g[idx][0]; adl_snap_g[i][1] = adl_ring_g[idx][1]; adl_snap_g[i][2] = adl_ring_g[idx][2];
+        adl_snap_b[i][0] = adl_ring_b[idx][0]; adl_snap_b[i][1] = adl_ring_b[idx][1]; adl_snap_b[i][2] = adl_ring_b[idx][2];
+        adl_snap_w[i][0] = adl_ring_w[idx][0]; adl_snap_w[i][1] = adl_ring_w[idx][1]; adl_snap_w[i][2] = adl_ring_w[idx][2];
+      }
+      xTaskNotifyGive(adl_task_handle);
+    }
+#endif
 
     float svm = sqrtf(ax * ax + ay * ay + az * az);
 

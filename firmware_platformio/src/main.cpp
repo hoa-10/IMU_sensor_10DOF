@@ -1,7 +1,11 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <NimBLEDevice.h>
+#include "esp32_fall_ai_model.h"
 
+#ifndef BLE_NAME
+#define BLE_NAME "ESP32_IMU"
+#endif
 #define SDA_PIN 3
 #define SCL_PIN 4
 
@@ -12,11 +16,13 @@
 // Pulse Sensor (analog, PPG quang hoc) - chan ADC1 con trong, khong dung chung voi I2C
 #define PULSE_PIN 5
 
-#define SERVICE_UUID        "19b10000-e8f2-537e-4f6c-d104768a1214"
-#define CHARACTERISTIC_UUID "19b10002-e8f2-537e-4f6c-d104768a1214"
+#define SERVICE_UUID         "19b10000-e8f2-537e-4f6c-d104768a1214"
+#define CHARACTERISTIC_UUID  "19b10002-e8f2-537e-4f6c-d104768a1214"
+#define CHAR_FALL_ALERT_UUID "19b10003-e8f2-537e-4f6c-d104768a1214"
 
 NimBLEServer* pServer = nullptr;
 NimBLECharacteristic* pCharacteristic = nullptr;
+NimBLECharacteristic* pFallAlertChar = nullptr;
 bool deviceConnected = false;
 
 // 12 x int16 Little-Endian = 24 bytes (goi tin stream lien tuc 50Hz)
@@ -109,9 +115,9 @@ void initSensors() {
   //   thuc te (~1.5V), giam do phan giai mV/ma bi lang phi.
   // - Dung analogReadMilliVolts() (co hieu chinh eFuse) thay vi analogRead()
   //   tho, giam meo phi tuyen cua SAR-ADC ESP32 da ghi nhan tren forum.
-  Serial.println("[INIT] Khoi tao Pulse Sensor tren GPIO 5 (ADC, 6dB, calibrated mV)...");
+  Serial.println("[INIT] Khoi tao Pulse Sensor tren GPIO 5 (ADC, 11dB, calibrated mV)...");
   analogReadResolution(12);
-  analogSetPinAttenuation(PULSE_PIN, ADC_6db);
+  analogSetPinAttenuation(PULSE_PIN, ADC_11db);   // 6 dB clips at ~1.75 V; the sensor idles at ~Vcc/2 = 1.65 V
 
   long sum = 0;
   for (int i = 0; i < 50; i++) {
@@ -251,17 +257,30 @@ void readPulseQuick() {
   }
 }
 
+// ===================== TINYML FALL DETECTOR STATE =====================
+static float ai_acc_buf[AI_TOTAL_SAMPLES][3];
+static float ai_gyr_buf[AI_TOTAL_SAMPLES][3];
+static int ai_buf_head = 0;
+static int ai_samples_recorded = 0;
+static int ai_post_samples_left = 0;
+static bool ai_is_capturing = false;
+static bool ai_fall_alert_active = false;
+static unsigned long ai_fall_alert_start_time = 0;
+static float ai_last_prob = 0.0f;
+static float ai_last_tilt_a = 0.0f;
+
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0); // chay pin (khong cam USB): khong cho block loop 50Hz khi khong ai doc Serial
   delay(1000);
-  Serial.println("\n[SYSTEM] Khoi dong ESP32-S3 9DOF + Pulse Sensor BLE 50Hz...");
+  Serial.println("\n[SYSTEM] Khoi dong ESP32-S3 9DOF + Pulse Sensor + TinyML AI Fall Detector...");
 
   // Tang toc I2C tu 100kHz len 400kHz (Fast Mode): giam thoi gian doc 3 cam bien tu 6ms xuong 1.5ms
   Wire.begin(SDA_PIN, SCL_PIN, 400000);
   Wire.setTimeOut(10);
   initSensors();
 
-  NimBLEDevice::init("ESP32_IMU");
+  NimBLEDevice::init(BLE_NAME);
   // Tang cong suat phat song Bluetooth len muc cuc dai (+9dBm) de xuyen vat can / co the nguoi tot hon, khong bi rot goi
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
 
@@ -275,15 +294,24 @@ void setup() {
   );
   pCharacteristic->setValue((uint8_t*)packet, sizeof(packet));
 
+  // Dac tinh phat tin hieu bao dong nga tu AI tren ESP32:
+  pFallAlertChar = pService->createCharacteristic(
+      CHAR_FALL_ALERT_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
+  );
+  std::string idleMsg = "STATUS:OK";
+  pFallAlertChar->setValue((uint8_t*)idleMsg.c_str(), idleMsg.length());
+
   pService->start();
 
   NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(SERVICE_UUID);
-  pAdvertising->setName("ESP32_IMU");
+  pAdvertising->setName(BLE_NAME);
   pAdvertising->setScanResponse(true);
   pAdvertising->start();
 
-  Serial.println("[BLE] Dang phat song Bluetooth 'ESP32_IMU' - SAN SANG!");
+  Serial.println("[BLE] Dang phat song Bluetooth " BLE_NAME " - SAN SANG!");
+  Serial.println("[AI] TinyML Fall Detector Model: READY (100% on-chip inference)!");
 }
 
 unsigned long lastTime = 0;
@@ -296,6 +324,92 @@ void loop() {
 
     readSensors();
     readPulseQuick();
+
+    // 1. Luu vao Circular Ring Buffer cho TinyML AI (150 mau = 3.0s)
+    ai_acc_buf[ai_buf_head][0] = ax;
+    ai_acc_buf[ai_buf_head][1] = ay;
+    ai_acc_buf[ai_buf_head][2] = az;
+    ai_gyr_buf[ai_buf_head][0] = gx;
+    ai_gyr_buf[ai_buf_head][1] = gy;
+    ai_gyr_buf[ai_buf_head][2] = gz;
+    ai_buf_head = (ai_buf_head + 1) % AI_TOTAL_SAMPLES;
+    if (ai_samples_recorded < AI_TOTAL_SAMPLES) ai_samples_recorded++;
+
+    float svm = sqrtf(ax * ax + ay * ay + az * az);
+
+    // 2. Co che AI Fall Detection State Machine tai bien
+    if (!ai_is_capturing) {
+      if (ai_samples_recorded >= AI_PRE_SAMPLES && svm >= AI_IMPACT_TRIGGER_G) {
+        ai_is_capturing = true;
+        ai_post_samples_left = AI_POST_SAMPLES; // Cho du 100 mau (2.0s) sau va cham
+        Serial.printf("\n>>> [AI TRIGGER] Xung va cham %.2fg! Dang thu thap cua so 2.0s...\n", svm);
+      }
+    } else {
+      ai_post_samples_left--;
+      if (ai_post_samples_left <= 0) {
+        ai_is_capturing = false;
+
+        // Chuyen circular buffer thanh mang tuyen tinh [-50 .. +100]
+        static float linear_acc[AI_TOTAL_SAMPLES][3]; // static: tranh tran stack loop (8KB)
+        static float linear_gyr[AI_TOTAL_SAMPLES][3];
+        int start_idx = (ai_buf_head - AI_TOTAL_SAMPLES + AI_TOTAL_SAMPLES) % AI_TOTAL_SAMPLES;
+        for (int i = 0; i < AI_TOTAL_SAMPLES; i++) {
+          int idx = (start_idx + i) % AI_TOTAL_SAMPLES;
+          linear_acc[i][0] = ai_acc_buf[idx][0];
+          linear_acc[i][1] = ai_acc_buf[idx][1];
+          linear_acc[i][2] = ai_acc_buf[idx][2];
+          linear_gyr[i][0] = ai_gyr_buf[idx][0];
+          linear_gyr[i][1] = ai_gyr_buf[idx][1];
+          linear_gyr[i][2] = ai_gyr_buf[idx][2];
+        }
+
+        // Trich xuat 10 dac trung dong hoc tren ESP32-S3
+        float f[10];
+        extract_fall_features(linear_acc, linear_gyr, AI_PRE_SAMPLES, f);
+
+        // Suy luan bang mo hinh Random Forest TinyML
+        float prob = predict_fall_ai(f);
+        ai_last_prob = prob;
+        ai_last_tilt_a = f[1];
+
+        Serial.println("\n=======================================================");
+        Serial.printf("[AI INFERENCE] Xac suat nga P_fall: %.1f%% (Nguong: %.0f%%)\n", prob * 100.0f, AI_FALL_PROB_THRESH * 100.0f);
+        Serial.printf("               Goc nghieng: %.1f° | Bat dong std: %.3fg | Gyro xoay: %.1f dps\n", f[1], f[2], f[9]);
+
+        // KET HOP AI VOI NGUONG VAN TOC XOAY GYRO:
+        // Cú ngã thật có lộn nhào xoay cực nhanh (thực tế >= 284 dps, trung vị 758 dps)
+        // Người tự nằm xuống giường chỉ xoay người từ từ (thực tế trung vị 28.5 dps, 90% dưới 188 dps)
+        if (prob >= AI_FALL_PROB_THRESH && f[9] >= 180.0f) {
+          ai_fall_alert_active = true;
+          ai_fall_alert_start_time = millis();
+          Serial.println(">>> [BÁO ĐỘNG SOS] CẢNH BÁO TÉ NGÃ ĐÃ ĐƯỢC XÁC NHẬN BỞI AI TRÊN ESP32! <<<");
+
+          if (deviceConnected && pFallAlertChar != nullptr) {
+            char alertBuf[32];
+            snprintf(alertBuf, sizeof(alertBuf), "FALL:%.0f%%:%.1fdeg", prob * 100.0f, f[1]);
+            pFallAlertChar->setValue((uint8_t*)alertBuf, strlen(alertBuf));
+            pFallAlertChar->notify();
+          }
+        } else {
+          if (prob >= AI_FALL_PROB_THRESH) {
+            Serial.printf("[AI REJECT] Xác suất AI cao (%.1f%%) nhưng vận tốc xoay thấp (%.1f dps < 180 dps) -> Nằm xuống giường/đệm có chủ đích.\n", prob * 100.0f, f[9]);
+          } else {
+            Serial.println("[AI REJECT] Khong phai nga - Hoat dong sinh hoat binh thuong.");
+          }
+        }
+        Serial.println("=======================================================\n");
+      }
+    }
+
+    // Tu dong tat trang thai bao dong sau 15 giay
+    if (ai_fall_alert_active && (now - ai_fall_alert_start_time >= 15000)) {
+      ai_fall_alert_active = false;
+      if (deviceConnected && pFallAlertChar != nullptr) {
+        std::string idleMsg = "STATUS:OK";
+        pFallAlertChar->setValue((uint8_t*)idleMsg.c_str(), idleMsg.length());
+        pFallAlertChar->notify();
+      }
+    }
 
     // 9 x int16 IMU (18 bytes)
     packet[0] = (int16_t)(ax * 1000.0f);
@@ -311,7 +425,8 @@ void loop() {
     // 3 x int16 Pulse (them 6 byte -> 24 byte)
     packet[9]  = (int16_t)pulseRawLatest;
     packet[10] = (int16_t)pulseQuickBPM;
-    packet[11] = (int16_t)pulseIBI;
+    // Neu AI phat hien nga, ghi co dac biet vao packet[11] (-999), nguoc lai truyen IBI binh thuong
+    packet[11] = ai_fall_alert_active ? (int16_t)-999 : (int16_t)pulseIBI;
 
     if (deviceConnected && pCharacteristic != nullptr) {
       pCharacteristic->setValue((uint8_t*)packet, sizeof(packet));
@@ -320,9 +435,10 @@ void loop() {
 
     if (now - lastPrint >= 500) {
       lastPrint = now;
-      Serial.printf("ACC[%.2f, %.2f, %.2f] | GYR[%.1f, %.1f, %.1f] | MAG[%.1f, %.1f, %.1f] | PULSE raw:%d quickBPM:%d IBI:%d | BLE: %s\n",
-                    ax, ay, az, gx, gy, gz, mx, my, mz,
-                    pulseRawLatest, pulseQuickBPM, pulseIBI,
+      Serial.printf("ACC[%.2f, %.2f, %.2f] | GYR[%.1f, %.1f, %.1f] | AI: %s | PULSE raw:%d BPM:%d | BLE: %s\n",
+                    ax, ay, az, gx, gy, gz,
+                    ai_fall_alert_active ? "!!! SOS FALL !!!" : "MONITORING",
+                    pulseRawLatest, pulseQuickBPM,
                     deviceConnected ? "DA KET NOI (50Hz)" : "DANG CHO KET NOI");
     }
   } else {

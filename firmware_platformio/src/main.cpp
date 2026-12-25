@@ -5,6 +5,10 @@
 #ifdef ENABLE_ADL_CLASSIFIER
 #include "esp32_adl_cheb_rc.h"
 #endif
+#if __has_include("secrets.h")   // WiFi upload; see secrets.example.h
+#include "cloud.h"
+#define ENABLE_CLOUD 1
+#endif
 
 #ifndef BLE_NAME
 #define BLE_NAME "ESP32_IMU"
@@ -40,6 +44,7 @@ bool deviceConnected = false;
 int16_t packet[12] = {0};
 
 float ax = 0.0f, ay = 0.0f, az = 0.0f;
+bool accOk = false;   // the last accelerometer read succeeded
 float gx = 0.0f, gy = 0.0f, gz = 0.0f;
 float mx = 0.0f, my = 0.0f, mz = 0.0f;
 
@@ -138,6 +143,7 @@ void initSensors() {
 }
 
 void readSensors() {
+  accOk = false;
   // 1. Gia toc ADXL345
   Wire.beginTransmission(ADXL345_ADDR);
   Wire.write(0x32);
@@ -149,6 +155,7 @@ void readSensors() {
       ax = (float)rx * 0.0039f;
       ay = (float)ry * 0.0039f;
       az = (float)rz * 0.0039f;
+      accOk = true;
     }
   }
 
@@ -324,7 +331,7 @@ void adlInferenceTask(void* param) {
 
 void setup() {
   Serial.begin(115200);
-  Serial.setTxTimeoutMs(0); // chay pin (khong cam USB): khong cho block loop 50Hz khi khong ai doc Serial
+  Serial.setTxTimeoutMs(1); // khong cho log chan loop 50Hz. KHONG dung 0: HWCDC::write lap gan nhu vo han khi cam USB ma khong ai doc log
   delay(1000);
   Serial.println("\n[SYSTEM] Khoi dong ESP32-S3 9DOF + Pulse Sensor + TinyML AI Fall Detector...");
 
@@ -377,6 +384,9 @@ void setup() {
 
   Serial.println("[BLE] Dang phat song Bluetooth " BLE_NAME " - SAN SANG!");
   Serial.println("[AI] TinyML Fall Detector Model: READY (100% on-chip inference)!");
+#ifdef ENABLE_CLOUD
+  cloud_begin();
+#endif
 }
 
 unsigned long lastTime = 0;
@@ -385,7 +395,8 @@ unsigned long lastPrint = 0;
 void loop() {
   unsigned long now = millis();
   if (now - lastTime >= 20) { // 50 Hz
-    lastTime = now;
+    lastTime = (now - lastTime < 100) ? lastTime + 20 : now;   // no drift: a late sample does not delay the next ones
+    bool fallNow = false;
 
     readSensors();
     readPulseQuick();
@@ -475,6 +486,7 @@ void loop() {
         // Người tự nằm xuống giường chỉ xoay người từ từ (thực tế trung vị 28.5 dps, 90% dưới 188 dps)
         if (prob >= AI_FALL_PROB_THRESH && f[9] >= 180.0f) {
           ai_fall_alert_active = true;
+          fallNow = true;
           ai_fall_alert_start_time = millis();
           Serial.println(">>> [BÁO ĐỘNG SOS] CẢNH BÁO TÉ NGÃ ĐÃ ĐƯỢC XÁC NHẬN BỞI AI TRÊN ESP32! <<<");
 
@@ -521,6 +533,14 @@ void loop() {
     packet[10] = (int16_t)pulseQuickBPM;
     // Neu AI phat hien nga, ghi co dac biet vao packet[11] (-999), nguoc lai truyen IBI binh thuong
     packet[11] = ai_fall_alert_active ? (int16_t)-999 : (int16_t)pulseIBI;
+
+#ifdef ENABLE_CLOUD
+#ifdef ENABLE_ADL_CLASSIFIER
+    if (accOk) cloud_add(packet, adl_cur_conf_pct ? ADL_CLASS_NAMES[adl_cur_cls] : "unknown", fallNow);
+#else
+    cloud_add(&packet[9], nullptr, false);
+#endif
+#endif
 
     if (deviceConnected && pCharacteristic != nullptr) {
       pCharacteristic->setValue((uint8_t*)packet, sizeof(packet));
